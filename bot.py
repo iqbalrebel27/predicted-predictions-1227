@@ -53,7 +53,6 @@ import math
 import os
 import re
 import sys
-import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -165,12 +164,6 @@ def as_list(payload, *keys):
     return []
 
 
-def normalize(text):
-    """Uppercase ASCII slug: 'Will Nicolás ...?' -> 'WILL_NICOLAS_...'."""
-    ascii_text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
-    return re.sub(r"[^A-Z0-9]+", "_", ascii_text.upper()).strip("_")
-
-
 def fetch_instruments(api_key):
     url = f"{PREDICTED_BASE}/v1/instruments?" + urllib.parse.urlencode(
         {"asset_class": "prediction"}
@@ -179,30 +172,45 @@ def fetch_instruments(api_key):
 
 
 def find_instrument(instruments, market_name, side):
-    """Match a plan row to a prediction instrument for the wanted side."""
-    wanted = normalize(market_name)
-    suffix = "_" + side.upper()
+    """Match a plan row to exactly one prediction instrument.
+
+    Matching is exact only: the instrument's name (or question/title
+    when no name field is present) must equal the planned market name
+    character for character, and its outcome_side must equal the
+    planned side. No fuzzy, prefix, substring or symbol-slug matching
+    is ever used: similar questions (e.g. "...through December 28?"
+    vs "...through December 31?") share long symbol prefixes, so any
+    approximate match can silently trade the wrong contract.
+
+    Raises ValueError unless exactly one exact candidate exists, so
+    the caller skips that market instead of guessing.
+    """
+    candidates = []
     for inst in instruments:
         if str(inst.get("asset_class", "prediction")).lower() != "prediction":
             continue
-        symbol = str(inst.get("symbol", ""))
-        stem = symbol.split(".")[0].upper()
-        inst_side = str(inst.get("outcome_side") or inst.get("side") or "").lower()
-        name_match = normalize(inst.get("name") or inst.get("question") or inst.get("title"))
-        if stem == wanted + suffix:
-            return inst
-        if name_match == wanted and (inst_side == side or stem.endswith(suffix)):
-            return inst
-    # Fallback: symbol stem starts with the question slug and ends with side.
-    for inst in instruments:
-        stem = str(inst.get("symbol", "")).split(".")[0].upper()
-        if stem.startswith(wanted[:40]) and stem.endswith(suffix):
-            return inst
-    return None
+        inst_name = inst.get("name") or inst.get("question") or inst.get("title") or ""
+        inst_side = str(inst.get("outcome_side") or "").strip().lower()
+        if str(inst_name).strip() == market_name and inst_side == side:
+            candidates.append(inst)
+    if len(candidates) != 1:
+        symbols = ", ".join(str(c.get("symbol")) for c in candidates) or "none"
+        raise ValueError(
+            f"exact-match failed for {market_name!r} side={side}: "
+            f"{len(candidates)} exact candidate(s) ({symbols}); "
+            "market skipped, no approximate match attempted"
+        )
+    return candidates[0]
 
 
 def gamma_market(market_name):
-    """Best-matching Polymarket gamma market for a question, or None."""
+    """Exact-question Polymarket gamma market, or None.
+
+    Exact only, for the same reason as find_instrument: a prefix or
+    substring match can price one contract off a near-identical
+    question with a different date. Zero or multiple exact matches
+    return None, which fails the price check and skips the market.
+    """
     url = f"{GAMMA_BASE}/public-search?" + urllib.parse.urlencode(
         {"q": market_name, "limit_per_type": 10}
     )
@@ -211,14 +219,12 @@ def gamma_market(market_name):
     for event in as_list(payload, "events", "data"):
         markets.extend(event.get("markets") or [])
     markets.extend(as_list(payload, "markets"))
-    wanted = normalize(market_name)
-    for market in markets:
-        if normalize(market.get("question")) == wanted:
-            return market
-    for market in markets:
-        if wanted[:40] in normalize(market.get("question")):
-            return market
-    return markets[0] if markets else None
+    exact = [
+        market
+        for market in markets
+        if str(market.get("question") or "").strip() == market_name
+    ]
+    return exact[0] if len(exact) == 1 else None
 
 
 def favourite_price(market, side):
@@ -244,7 +250,12 @@ def build_rows(api_key):
     instruments = fetch_instruments(api_key)
     rows = []
     for name, side, allocation, max_price in PLAN:
-        inst = find_instrument(instruments, name, side)
+        match_error = None
+        try:
+            inst = find_instrument(instruments, name, side)
+        except ValueError as exc:
+            inst = None
+            match_error = str(exc)
         market = gamma_market(name)
         price = favourite_price(market, side)
         liquidity = 0.0
@@ -272,6 +283,7 @@ def build_rows(api_key):
                 "max_price": max_price,
                 "symbol": (inst or {}).get("symbol"),
                 "instrument": inst,
+                "match_error": match_error,
                 "price": price,
                 "liquidity": liquidity,
                 "qty": qty,
@@ -295,6 +307,8 @@ def print_rows(rows):
             f"{row['symbol'] or '(no instrument)'}  failed: {failed}"
         )
         print(f"     {row['name']}")
+        if row.get("match_error"):
+            print(f"     {row['match_error']}")
     print(f"planned allocation ${total:,} of $100,000 equity; rest stays in cash")
 
 

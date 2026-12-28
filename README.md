@@ -64,6 +64,12 @@ python3 bot.py --live     # place the planned paper limit buys
 - Python standard library only.
 - Orders are tagged `mf1.<commit8>.<n>` and are idempotent across runs:
   anything already recorded in the state file is never re-ordered.
+- Instrument matching is exact-match only: planned market name and
+  `outcome_side` must match exactly one instrument, with no fuzzy,
+  prefix or substring fallback (near-identical questions such as
+  "...through December 28?" vs "...through December 31?" share long
+  symbol prefixes). Zero or multiple exact candidates skip that
+  market with a clear message instead of guessing.
 
 ---
 
